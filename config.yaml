@@ -1,0 +1,58 @@
+# Pipeline configuration. Edit this file, not the code.
+
+lookback_days: 10          # social + news window requested by the assignment
+price_history_days: 180    # daily bars pulled for support/resistance and price features
+min_train_dates: 3         # walk-forward: first test date after this many training dates
+ridge_alpha: 30.0          # heavy shrinkage: tens of training rows versus a dozen features
+
+actors:                    # Apify actors used (also listed in SUBMISSION.md)
+  naver: hgservices/naver-stock-discussion-scraper
+  lihkg: claude_code_reviewer/lihkg-scraper
+  telegram: automation-lab/telegram-scraper
+
+limits:
+  naver_max_posts_per_stock: 400
+  lihkg_max_items_per_keyword: 50
+  telegram_max_messages_per_channel: 100
+
+exa:
+  num_results: 8
+  max_characters: 1200
+  category: news
+
+sentiment:
+  engine: lexicon          # lexicon (no key needed) or llm (needs ANTHROPIC_API_KEY)
+  llm_model: claude-haiku-5-5
+  llm_batch_size: 25
+
+signals:
+  direction_threshold: 0.10   # |combined score| above this is bullish / bearish
+  social_weight: 0.7
+  news_weight: 0.3
+  half_life_days: 3           # recent posts count more
+
+exchanges:
+  HKEX:
+    timezone: Asia/Hong_Kong
+    currency: HKD
+    sources: [lihkg, telegram]
+    # Telegram needs public channel usernames that discuss HK stocks.
+    # Add at least one, for example: ["some_hk_stock_channel"]. Open t.me/s/<name> to confirm it has a public preview.
+    telegram_channels: []
+    assets:
+      - {ticker: "0700.HK", code: "00700", name: "Tencent Holdings",  aliases: ["騰訊", "鵝廠", "腾讯", "Tencent", "0700", "00700"]}     
+      - {ticker: "9988.HK", code: "09988", name: "Alibaba Group",     aliases: ["阿里巴巴", "阿里", "Alibaba", "9988", "09988"]}
+      - {ticker: "1810.HK", code: "01810", name: "Xiaomi",            aliases: ["小米", "Xiaomi", "1810", "01810"]}
+      - {ticker: "3690.HK", code: "03690", name: "Meituan",           aliases: ["美團", "美团", "Meituan", "3690", "03690"]}
+      - {ticker: "0005.HK", code: "00005", name: "HSBC Holdings",     aliases: ["滙豐", "汇丰", "HSBC", "0005", "00005"]}
+  KRX:
+    timezone: Asia/Seoul
+    currency: KRW
+    sources: [naver, telegram]
+    telegram_channels: []
+    assets:
+      - {ticker: "005930.KS", code: "005930", name: "Samsung Electronics", aliases: ["삼성전자", "Samsung Electronics", "005930"]}
+      - {ticker: "000660.KS", code: "000660", name: "SK hynix",            aliases: ["SK하이닉스", "하이닉스", "SK hynix", "000660"]}
+      - {ticker: "035420.KS", code: "035420", name: "NAVER",               aliases: ["네이버", "NAVER", "035420"]}
+      - {ticker: "035720.KS", code: "035720", name: "Kakao",               aliases: ["카카오", "Kakao", "035720"]}
+      - {ticker: "373220.KS", code: "373220", name: "LG Energy Solution",  aliases: ["LG에너지솔루션", "엘지에너지솔루션", "LG Energy Solution", "373220"]}
