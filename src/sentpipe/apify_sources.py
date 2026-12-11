@@ -28,21 +28,27 @@ class ApifyRunner:
         self.raw_dir = Path(raw_dir)
         self.raw_dir.mkdir(parents=True, exist_ok=True)
 
-    def run(self, actor_id: str, run_input: dict, cache_name: str) -> list[dict]:
-        """Run an actor and wait for it. Written to work with apify-client 1.x, 2.x and 3.x, whose
-        run options and return types differ (dict in 1.x, a Run object later)."""
-        log.info("Apify run: %s (%s)", actor_id, cache_name)
-        run = self.client.actor(actor_id).call(run_input=run_input)
-        if run is None:
-            raise RuntimeError(f"Apify returned no run for {actor_id}; check your token and the actor page.")
-        dataset_id = _run_field(run, "default_dataset_id", "defaultDatasetId")
-        run_id = _run_field(run, "id", "id")
-        items = list(self.client.dataset(dataset_id).iterate_items())
+    def write_cache(self, cache_name: str, actor_id: str, run_input: dict, items: list[dict], run_id: str = "") -> None:
         (self.raw_dir / f"{cache_name}.json").write_text(
             json.dumps({"actor": actor_id, "input": run_input, "run_id": str(run_id), "items": items},
                        ensure_ascii=False, indent=1, default=str),
             encoding="utf-8",
         )
+
+    def run(self, actor_id: str, run_input: dict, cache_name: str) -> list[dict]:
+        """Run an actor and wait for it. Works with apify-client 1.x, 2.x and 3.x, whose
+        return types differ (dict in 1.x, a Run object later)."""
+        log.info("Apify run: %s (%s)", actor_id, cache_name)
+        run = self.client.actor(actor_id).call(run_input=run_input)
+        if run is None:
+            raise RuntimeError(f"Apify returned no run for {actor_id}; check your token and the actor page.")
+        status = _run_field(run, "status", "status")
+        status = str(getattr(status, "value", status))
+        if "SUCCEEDED" not in status.upper():
+            log.warning("  run status is %s, so results may be incomplete (see the run log in Apify Console)", status)
+        dataset_id = _run_field(run, "default_dataset_id", "defaultDatasetId")
+        items = list(self.client.dataset(dataset_id).iterate_items())
+        self.write_cache(cache_name, actor_id, run_input, items, _run_field(run, "id", "id"))
         log.info("  -> %d rows", len(items))
         return items
 
@@ -130,6 +136,41 @@ def normalize_lihkg(items: list[dict], assets: list[dict], exchange: str) -> pd.
             })
     return finalize_posts(rows)
 
+def lihkg_thread_input(thread_ids: list[str], max_replies: int) -> dict:
+    """Step 2 for LIHKG: fetch the replies of the busiest threads found by the keyword search."""
+    return {"mode": "thread", "threadIds": [str(t) for t in thread_ids], "maxItems": len(thread_ids),
+            "maxReplies": max_replies, "proxyConfiguration": {"useApifyProxy": True}}
+
+
+def pick_threads(thread_posts: pd.DataFrame, n: int) -> list[str]:
+    """The n most-replied-to threads among the matched search hits."""
+    if thread_posts.empty or n <= 0:
+        return []
+    t = thread_posts.drop_duplicates("post_id").sort_values("reposts", ascending=False)
+    return [str(x) for x in t["post_id"].head(n)]
+
+
+def normalize_lihkg_replies(items: list[dict], thread_tickers: dict[str, list[str]], assets: list[dict],
+                            exchange: str) -> pd.DataFrame:
+    """Reply rows have a reply_id. A reply is filed under the stock it names, or else under the
+    stock(s) its thread was found for. own_text is used so quoted tone is not blamed on the replier."""
+    rows = []
+    for it in items:
+        if not it.get("reply_id"):
+            continue  # the thread's opening post is already covered by the search rows
+        text = pick(it, ["own_text", "content"], "")
+        if not text:
+            continue
+        named = [a["ticker"] for a in match_assets(text, assets)]
+        for tk in named or thread_tickers.get(str(it.get("thread_id")), []):
+            rows.append({
+                "exchange": exchange, "ticker": tk, "source": "lihkg",
+                "post_id": f"r{it['reply_id']}", "ts_utc": to_utc(it.get("created_at")), "text": text,
+                "likes": to_num(it.get("like_count")), "reposts": 0.0, "views": 0.0,
+                "author": it.get("author"), "followers": None, "is_holder": False,
+            })
+    return finalize_posts(rows)
+
 # ---------------------------------------------------------------- Telegram public channels
 
 def telegram_input(assets: list[dict], channels: list[str], days: int, max_messages: int) -> dict:
@@ -161,6 +202,70 @@ def normalize_telegram(items: list[dict], assets: list[dict], exchange: str) -> 
 
 # ---------------------------------------------------------------- orchestration
 
+def naver_missing(items: list[dict], assets: list[dict]) -> list[str]:
+    got = {str(i.get("stockCode")) for i in items if i.get("type", "post") == "post"}
+    return [a["code"] for a in assets if a["code"] not in got]
+
+
+def cache_exists(raw_dir: Path, name: str) -> bool:
+    return (Path(raw_dir) / f"{name}.json").exists()
+
+
+def _fetch_naver(cfg, assets, name, runner, raw_dir, replay, exchange):
+    """Reuse cached posts when asked, and only pay to fetch the stocks that are still missing."""
+    lim, days = cfg["limits"], cfg["lookback_days"]
+    reuse = replay or cfg.get("reuse_cache", False)
+    items = load_cached(raw_dir, name) if reuse else []
+    if replay:
+        return normalize_naver(items, assets, exchange)
+    actor = cfg["actors"]["naver"]
+    if not items:
+        inp = naver_input(assets, days, lim["naver_max_posts_per_stock"])
+        items = runner.run(actor, inp, name)
+    else:
+        log.info("Reusing cached Naver posts (%d rows), no credits spent on them.", len(items))
+    miss = naver_missing(items, assets)
+    if miss:
+        log.warning("Naver has no posts for %s yet. Fetching only those stocks.", miss)
+        part = [a for a in assets if a["code"] in miss]
+        items = items + runner.run(actor, naver_input(part, days, lim["naver_max_posts_per_stock"]), name + "_part")
+        runner.write_cache(name, actor, {"stocks": [a["code"] for a in assets]}, items)
+        still = naver_missing(items, assets)
+        if still:
+            log.warning("Naver still has no posts for %s. If the run log says 'spending limit', "
+                        "raise or wait out the limit in Apify Console (Settings, Billing).", still)
+    return normalize_naver(items, assets, exchange)
+
+
+def _fetch_lihkg(cfg, assets, name, runner, raw_dir, replay, exchange):
+    lim, days = cfg["limits"], cfg["lookback_days"]
+    n_threads = lim.get("lihkg_threads_for_replies", 15)
+    max_replies = lim.get("lihkg_max_replies_per_thread", 40)
+    reuse = replay or cfg.get("reuse_cache", False)
+    actor = cfg["actors"]["lihkg"]
+    if reuse and cache_exists(raw_dir, name):
+        items = load_cached(raw_dir, name)
+        if not replay:
+            log.info("Reusing cached LIHKG search results (%d rows).", len(items))
+    else:
+        items = runner.run(actor, lihkg_input(assets, days, lim["lihkg_max_items_per_keyword"]), name)
+    threads = normalize_lihkg(items, assets, exchange)
+    if reuse and cache_exists(raw_dir, name + "_replies"):
+        replies_raw = load_cached(raw_dir, name + "_replies")
+        if not replay:
+            log.info("Reusing cached LIHKG replies (%d rows).", len(replies_raw))
+    elif replay:
+        replies_raw = []
+    else:
+        ids = pick_threads(threads, n_threads)
+        replies_raw = runner.run(actor, lihkg_thread_input(ids, max_replies), name + "_replies") if ids else []
+    t_map = threads.groupby("post_id")["ticker"].apply(lambda x: sorted(set(x))).to_dict() if len(threads) else {}
+    t_map = {str(k): v for k, v in t_map.items()}
+    replies = normalize_lihkg_replies(replies_raw, t_map, assets, exchange)
+    frames = [f for f in (threads, replies) if len(f)]
+    return pd.concat(frames, ignore_index=True) if frames else finalize_posts([])
+
+
 def fetch_exchange_posts(cfg: dict, exchange: str, runner: ApifyRunner | None, raw_dir: Path,
                          replay: bool = False) -> pd.DataFrame:
     ex = cfg["exchanges"][exchange]
@@ -170,23 +275,20 @@ def fetch_exchange_posts(cfg: dict, exchange: str, runner: ApifyRunner | None, r
     for src in ex["sources"]:
         name = f"{exchange}_{src}"
         if src == "naver":
-            fn_in = lambda: naver_input(assets, days, lim["naver_max_posts_per_stock"])  # noqa: E731
-            norm = normalize_naver
+            frames.append(_fetch_naver(cfg, assets, name, runner, raw_dir, replay, exchange))
         elif src == "lihkg":
-            fn_in = lambda: lihkg_input(assets, days, lim["lihkg_max_items_per_keyword"])  # noqa: E731
-            norm = normalize_lihkg
+            frames.append(_fetch_lihkg(cfg, assets, name, runner, raw_dir, replay, exchange))
         elif src == "telegram":
             channels = ex.get("telegram_channels") or []
             if not channels and not replay:
                 log.warning("%s: no telegram_channels in config.yaml, skipping Telegram. "
                             "The assignment needs 2 sources per exchange.", exchange)
                 continue
-            fn_in = lambda: telegram_input(assets, channels, days, lim["telegram_max_messages_per_channel"])  # noqa: E731
-            norm = normalize_telegram
+            use_cache = replay or (cfg.get("reuse_cache", False) and cache_exists(raw_dir, name))
+            items = load_cached(raw_dir, name) if use_cache else runner.run(
+                cfg["actors"]["telegram"], telegram_input(assets, channels, days, lim["telegram_max_messages_per_channel"]), name)
+            frames.append(normalize_telegram(items, assets, exchange))
         else:
             log.warning("unknown source %s", src)
-            continue
-        items = load_cached(raw_dir, name) if replay else runner.run(cfg["actors"][src], fn_in(), name)
-        frames.append(norm(items, assets, exchange))
     frames = [f for f in frames if len(f)]
     return pd.concat(frames, ignore_index=True) if frames else finalize_posts([])
